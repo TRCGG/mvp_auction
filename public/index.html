@@ -723,6 +723,7 @@ let adminEntry=false;                  // 관리자 목록에서 남의 방에 �
 let poolView='order';                 // 남은 매물 보기: 순서('order')·포지션('pos')·솔랭('tier')·클랜티어('grade')·클랜점수('score')
 let draftOrder=null;                   // 드래프트 첫 라운드 지명 순서(팀 id 배열). 진행자가 준비 화면에서 정함.
 let tiePick=[];                        // 동점 정리 중 진행자가 '먼저'로 지정한 팀 (묶음별 id 배열)
+let manualTeam=null;                   // 목표 범위 방 마지막 라운드에서 진행자가 수동 배정할 팀 id
 let editCtx=null;                      // 방 설정 수정 컨텍스트 {code, hostKey}. 수정 화면이 떠 있는 동안만.
 let editing=false;                     // 수정 화면 표시 중 — 브로드캐스트 paint()가 폼을 덮어쓰지 않게 막습니다.
 let pendingEdit=false;                 // 대시보드 '수정' 버튼 경유 입장 — hello 수신 후 자동으로 수정 화면.
@@ -1012,7 +1013,8 @@ function onEvent(ev){
   else if(ev.kind==='reset') toast('처음 상태로 초기화되었습니다');
   else if(ev.kind==='update'){ if(me.role!=='host') toast('진행자가 방 설정을 변경했습니다'); }
   else if(ev.kind==='pick'){
-    flash(`${esc(ev.team)}<br><span style="font-size:.5em">${esc(ev.player)} 지명</span>`); if(sfxOn()) soldChime();
+    manualTeam=null;   // 그 팀은 자리가 찼습니다. 다음 배정은 팀을 다시 고르게 합니다
+    flash(`${esc(ev.team)}<br><span style="font-size:.5em">${esc(ev.player)} ${ev.manual?'수동 배정':'지명'}</span>`); if(sfxOn()) soldChime();
     // 차례가 넘어간 팀 카드에 글로우를 한 번 얹어 '턴이 바뀌었다'가 눈에 들어오게 합니다.
     requestAnimationFrame(()=>{ const t=document.querySelector('.team.turn'); if(t) t.classList.add('anim-turn'); });
     // 이 지명으로 라운드가 끝나며 총점 동점이 생겼으면 곧바로 알립니다.
@@ -1367,7 +1369,7 @@ function stage(){
           :l.kind==='assign'
           ?`<div><em style="color:var(--ok)">배정</em><b>${esc(l.player)}</b> → ${esc(l.team)}</div>`
           :l.kind==='pick'
-          ?`<div><em style="color:var(--gold)">지명</em><b>${esc(l.player)}</b> → ${esc(l.team)}</div>`
+          ?`<div><em style="color:var(--gold)">${l.manual?'수동':'지명'}</em><b>${esc(l.player)}</b> → ${esc(l.team)}</div>`
           :l.kind==='roll'
           ?`<div class="lr"><em style="color:var(--gold)">${l.order.some(o=>o.by==='dice')?'🎲':'지정'}</em><span class="lr-b">${
               l.order.map(o=>`<span>${esc(o.n)} 팀 ${o.by==='dice'?`주사위: <b class="num">${o.v}</b>`:o.by==='host'?'— 지정':'— 단독'}</span>`).join('')
@@ -1580,6 +1582,34 @@ function scoreOrderClient(base){
     .map(t=>t.id);
 }
 
+// 수동 배정을 쓸 수 있는가: 목표 범위 방 · 진행자 · 마지막 라운드가 열려 있음(서버 lastRoundOpen과 같은 조건).
+function manualOn(){
+  const d=S&&S.draft;
+  if(!d||!d.band||me.role!=='host'||S.mode!=='draft'||S.phase!=='live'||d.tie) return false;
+  const all=totalPicks(d);
+  return d.seq.length===all&&d.ptr>=all-S.teams.length&&d.ptr<all;
+}
+// 지금 유효한 수동 배정 팀. 지명을 마쳤거나 라운드·상태가 바뀌었으면 null.
+function manualPickTeam(){
+  if(!manualTeam||!manualOn()) return null;
+  return S.draft.seq.slice(S.draft.ptr).includes(manualTeam)?manualTeam:null;
+}
+// 진행자 전용 수동 배정 줄 — 이번 라운드에 아직 지명하지 않은 팀을 고르면
+// 오른쪽 매물을 눌러 목표 범위·순서와 상관없이 그 팀에 넣습니다.
+function manualPanel(d){
+  if(!manualOn()) return '';
+  const mt=manualPickTeam();
+  const ids=[...new Set(d.seq.slice(d.ptr))];
+  const btns=ids.map(id=>{ const t=S.teams.find(x=>x.id===id); if(!t) return '';
+    return `<button class="btn sm${mt===id?' gold':' ghost'}" data-manual="${id}">${esc(t.leader)} <span style="color:var(--muted)">${teamTotal(t)}</span></button>`; }).join('');
+  const t=mt&&S.teams.find(x=>x.id===mt);
+  return `<div class="panel sub" style="margin-top:12px;padding:10px 12px">
+    <div class="hint" style="margin:0 0 8px"><b style="color:var(--gold)">마지막 라운드 · 수동 배정</b> — 팀을 고른 뒤 오른쪽 매물을 누르면 목표 범위와 순서에 상관없이 그 팀에 넣습니다.</div>
+    <div class="row" style="flex-wrap:wrap;gap:6px">${btns}${mt?'<button class="btn sm ghost" id="bManualOff">취소</button>':''}</div>
+    ${t?`<div class="hint" style="margin:8px 0 0"><b style="color:var(--gold)">${esc(t.leader)} 팀</b>에 넣을 선수를 누르세요 (현재 ${teamTotal(t)}점 · 범위 ${d.band.lo}~${d.band.hi})</div>`:''}
+  </div>`;
+}
+
 // 내 차례가 몇 픽 뒤인지(팀장 화면 안내용). 현재 차례거나 남은 차례가 없으면 0.
 function picksUntilMyTurn(d){
   if(!me.teamId) return 0;
@@ -1747,6 +1777,7 @@ function draftBody(){
       :me.role==='host'?'현재 팀장이 고르는 중입니다. 오른쪽 매물을 클릭하면 진행자가 대신 지명합니다.'
       :wait>0?`다른 팀 차례입니다. <b style="color:var(--gold)">내 차례까지 ${wait}픽</b> 남았습니다.`
       :'다른 팀 차례입니다. 남은 매물을 살펴보세요.'}</div>
+    ${manualPanel(d)}
     ${me.role==='host'?`<div class="row end mt-3">
       <button class="btn sm" id="bPause">${S.pausedLeft!=null?'재개':'일시정지'}</button>
       <button class="btn sm" id="bUndo">되돌리기</button>
@@ -1776,7 +1807,9 @@ function poolPanel(){
   const iCanPick=dLive&&(host||me.teamId===curId);   // 지금 지명할 수 있는 사람인가
   const curTeam=curId?S.teams.find(x=>x.id===curId):null;
   // 목표 범위가 있는 방이면 서버가 지금 차례 팀이 뽑을 수 있는 선수 목록을 내려줍니다.
-  const bandOk=dLive&&Array.isArray(S.draft.allow)?new Set(S.draft.allow):null;
+  // 수동 배정 팀을 골랐으면 범위·클랜티어 판정 없이 남은 매물 전원을 누를 수 있습니다.
+  const mt=dLive?manualPickTeam():null;
+  const bandOk=dLive&&!mt&&Array.isArray(S.draft.allow)?new Set(S.draft.allow):null;
   const draw=S.orderMode==='draw';
   const rem=remaining().filter(p=>p.id!==S.current);
   const posline=LINES.map(l=>`${l} ${rem.filter(p=>p.line===l).length}`).join(' · ');
@@ -1816,7 +1849,7 @@ function poolPanel(){
     if(draft){
       // 드래프트: 내 차례(또는 진행자)면 적격 매물에 지명 버튼, 아니면 표시만.
       let eligible=iCanPick&&p.status!=='sold';
-      if(eligible&&tierMode()&&curTeam){ const b=gradeBand(p.grade); eligible=b>=0&&!teamBandsClient(curTeam).has(b); }
+      if(eligible&&!mt&&tierMode()&&curTeam){ const b=gradeBand(p.grade); eligible=b>=0&&!teamBandsClient(curTeam).has(b); }
       if(eligible&&bandOk) eligible=bandOk.has(p.id);
       return eligible
         ? `<button class="pcard pick" data-pick="${p.id}" ${bst}>${inner}</button>`
@@ -2047,7 +2080,12 @@ function wire(){
   if(custom) custom.onkeydown=e=>{ if(e.key==='Enter') doCustom(); };
   document.querySelectorAll('[data-bid]').forEach(b=>b.onclick=()=>send('bid',{amount:+b.dataset.bid}));
   document.querySelectorAll('[data-lot]').forEach(b=>b.onclick=()=>send('lot',{id:b.dataset.lot}));
-  document.querySelectorAll('[data-pick]').forEach(b=>b.onclick=()=>send('pick',{playerId:b.dataset.pick,ptr:S.draft?S.draft.ptr:-1}));
+  document.querySelectorAll('[data-pick]').forEach(b=>b.onclick=()=>{
+    const mt=manualPickTeam();
+    send('pick',{playerId:b.dataset.pick,ptr:S.draft?S.draft.ptr:-1,...(mt?{manual:true,teamId:mt}:{})});
+  });
+  document.querySelectorAll('[data-manual]').forEach(b=>b.onclick=()=>{ manualTeam=manualTeam===b.dataset.manual?null:b.dataset.manual; paint(); });
+  on('bManualOff',()=>{ manualTeam=null; paint(); });
   // 유찰/대기 카드 → 팀 카드로 드래그해 0P 배정 (진행자, 매물 없을 때)
   // 전용 타입(application/x-dpid)을 실어, 외부 텍스트·링크 드래그는 무시합니다.
   const isCard=e=>e.dataTransfer.types.includes('application/x-dpid');

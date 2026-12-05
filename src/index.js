@@ -1107,6 +1107,13 @@ export class AuctionRoom {
     const d = this.S.draft;
     return d ? this.S.teams.length * d.picksPerTeam : 0;
   }
+  /** 마지막 라운드의 지명 순서가 열려 있는가. 점수 모드는 라운드마다 seq를 늘리므로
+   *  seq가 전체 지명 수만큼 찼다면 마지막 라운드가 열린 것입니다(동점 정리 중이면 아직 아님). */
+  lastRoundOpen() {
+    const d = this.S.draft;
+    return !!d && !d.tie && d.seq.length === this.totalPicks()
+      && d.ptr >= this.totalPicks() - this.S.teams.length && d.ptr < this.totalPicks();
+  }
   /** 점수 모드의 다음 라운드 지명 순서(현재 총점 기준). */
   nextRoundOrder() {
     const d = this.S.draft;
@@ -1443,9 +1450,20 @@ export class AuctionRoom {
         if (this.S.pausedLeft != null) return deny('일시정지 상태입니다');
         const d = this.S.draft;
         if (d.tie) return deny('총점 동점을 정리하는 중입니다. 진행자가 우선순위를 정해야 합니다');
-        const curId = d.seq[d.ptr];
         // 화면이 아직 갱신되지 않은 채로 연타하면 다음 차례 팀에 잘못 지명될 수 있어, 클라가 보낸 순번과 대조합니다.
         if (typeof m.ptr === 'number' && m.ptr !== d.ptr) return deny('화면이 막 갱신되었습니다. 다시 지명해주세요');
+        // 수동 배정: 목표 범위가 있는 방의 마지막 라운드에서 진행자가 팀을 골라 범위 제한 없이 넣습니다.
+        // 마지막 라운드는 팀마다 한 자리씩만 남아 범위가 선택지를 거의 다 막는 경우가 많아서입니다.
+        // 차례도 무시할 수 있게, 고른 팀을 이번 라운드에서 아직 지명하지 않은 팀 중에서 찾아 지금 자리로 당깁니다.
+        const manual = m.manual === true;
+        let curId = d.seq[d.ptr];
+        if (manual) {
+          if (role !== 'host') return deny('수동 배정은 진행자만 할 수 있습니다');
+          if (!d.band) return deny('수동 배정은 목표 범위를 켠 방에서만 쓸 수 있습니다');
+          if (!this.lastRoundOpen()) return deny('수동 배정은 마지막 라운드에서만 할 수 있습니다');
+          if (d.seq.indexOf(m.teamId, d.ptr) < 0) return deny('이번 라운드에 이미 지명을 마친 팀입니다');
+          curId = m.teamId;
+        }
         if (role !== 'host' && teamId !== curId) return deny('지금은 당신 차례가 아닙니다');
         const p = this.S.pool.find(x => x.id === m.playerId);
         if (!p) return deny('없는 선수입니다');
@@ -1458,16 +1476,22 @@ export class AuctionRoom {
           if (b < 0) return deny('클랜티어가 없는 선수는 클랜티어 균형 드래프트에서 지명할 수 없습니다');
           if (this.teamBands(t).has(b)) return deny(`${t.name}은 이미 클랜티어 ${b + 1}을 채웠습니다`);
         }
-        const ba = this.bandAllowFor(t);
+        const ba = manual ? null : this.bandAllowFor(t);
         if (ba && !ba.ids.includes(p.id)) {
           return deny(ba.forced
             ? `목표 범위(${d.band.lo}~${d.band.hi}점)를 모든 팀이 지킬 수 있는 선수가 없어, 팀 간 차이가 가장 작아지는 선수만 지명할 수 있습니다`
             : `${p.name}을 지명하면 모든 팀이 목표 범위(${d.band.lo}~${d.band.hi}점) 안에 들어올 수 없습니다`);
         }
         await this.snapshot();
+        if (manual) {
+          // 남은 팀들의 상대 순서는 그대로 두고 고른 팀만 지금 자리로 옮깁니다.
+          d.seq.splice(d.seq.indexOf(t.id, d.ptr), 1);
+          d.seq.splice(d.ptr, 0, t.id);
+        }
         p.status = 'sold'; p.teamId = t.id; p.price = 0;
         t.players.push({ name: p.name, line: p.line, price: 0, grade: p.grade });   // grade: 팀 명단에 클랜티어 표기용
-        this.S.log.unshift({ kind: 'pick', player: p.name, team: t.name });
+        this.S.log.unshift(manual ? { kind: 'pick', player: p.name, team: t.name, manual: true }
+          : { kind: 'pick', player: p.name, team: t.name });
         this.S.log = this.S.log.slice(0, 60);
         d.ptr++;
         // 점수 드래프트: 한 라운드가 끝나면 바뀐 총점으로 다음 라운드를 엽니다.
@@ -1480,7 +1504,7 @@ export class AuctionRoom {
         else if (!tie) { this.S.deadline = Date.now() + this.S.clock * 1000; }
         await this.armExpiry();
         await this.save();
-        return this.broadcast({ event: { kind: 'pick', player: p.name, team: t.name } });
+        return this.broadcast({ event: { kind: 'pick', player: p.name, team: t.name, manual } });
       }
       case 'tiebreak': {
         // 총점 동점 정리. 진행자가 주사위를 굴리거나(mode:'roll') 우선순위를 직접 지정합니다(order).
